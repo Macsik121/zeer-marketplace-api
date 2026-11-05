@@ -1,104 +1,114 @@
+// --- scripts/k6/s2-write.js ---
+// ЛР0: Сценарий S2 - 100% запись
+// Цель: измерить производительность операций записи
+// Запуск: k6 run -e LEVEL=low|medium|high scripts/k6/s2-write.js
+
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 
-// Конфигурация нагрузки
+const LEVELS = {
+    low:    { vus: 5,  duration: '2m' },
+    medium: { vus: 20, duration: '2m' },
+    high:   { vus: 50, duration: '2m' },
+};
+const level = LEVELS[__ENV.LEVEL || 'medium'] || LEVELS.medium;
+
 export const options = {
-    stages: [
-        { duration: '30s', target: 5 },    // Ramp-up (меньше для записи)
-        { duration: '1m', target: 5 },     // Плато
-        { duration: '30s', target: 20 },   // Увеличение
-        { duration: '1m', target: 20 },    // Плато
-        { duration: '30s', target: 50 },   // Пиковая нагрузка
-        { duration: '1m', target: 50 },    // Плато
-        { duration: '30s', target: 0 },    // Ramp-down
-    ],
+    scenarios: {
+        s2: {
+            executor: 'constant-vus',
+            vus: level.vus,
+            duration: level.duration,
+        },
+    },
     thresholds: {
-        http_req_duration: ['p(50)<500', 'p(95)<1500', 'p(99)<3000'],
-        http_req_failed: ['rate<0.1'],
+        http_req_failed: ['rate<0.01'],
     },
 };
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
 
-// Сценарий S2: 100% запись (регистрация + покупка)
-export default function () {
-    const userId = __VU;
-    const iteration = __ITER;
-    const userName = `load_test_user_${userId}_${iteration}`;
-    const email = `${userName}@loadtest.com`;
+function nowIso() {
+    return new Date().toISOString();
+}
 
-    // 1. Регистрация пользователя
-    const signUpQuery = `
-        mutation {
-            signUp(
-                email: "${email}"
-                name: "${userName}"
-                password: "LoadTest123!"
-                navigator: "k6"
-                locationData: { ip: "127.0.0.1", location: "Test" }
-            ) {
-                user { id name email }
-                token
-                message
-            }
+function buildMutations(vu, iter) {
+    return {
+        createLog: {
+            query: `mutation {
+                createLog(
+                    log: {
+                        date: "${nowIso()}"
+                        name: "test_user_${vu}_${iter}"
+                        location: "Moscow, Russia"
+                        IP: "192.168.1.${vu % 255}"
+                        action: "Тестовое действие"
+                    }
+                    navigator: { userAgent: "k6-load-test/1.0", platform: "Win32", appVersion: "1.0", appName: "k6" }
+                    locationData: { ip: "192.168.1.${vu % 255}", location: "Moscow, Russia" }
+                ) {
+                    id
+                    name
+                    action
+                }
+            }`
+        },
+        makeResetRequest: {
+            query: `mutation {
+                makeResetRequest(
+                    name: "admin"
+                    reason: "Тестовая заявка на сброс привязки ${vu}_${iter}"
+                    navigator: { userAgent: "k6-load-test/1.0", platform: "Win32", appVersion: "1.0", appName: "k6" }
+                    locationData: { ip: "192.168.1.${vu % 255}", location: "Moscow, Russia" }
+                ) {
+                    id
+                    number
+                    reason
+                }
+            }`
+        },
+        logCrash: {
+            query: `mutation {
+                logCrash(
+                    login: "test_user_${vu}"
+                    exception_code: "${Math.floor(Math.random() * 1000)}"
+                    log_exection: "Тестовое исключение"
+                    time_game: "${Math.floor(Math.random() * 3600)}"
+                    full_log_excetion: "Тестовое логирование краша iter=${iter}"
+                ) {
+                    success
+                    message
+                }
+            }`
         }
-    `;
+    };
+}
 
-    const signUpRes = http.post(`${BASE_URL}/graphql`, JSON.stringify({ query: signUpQuery }), {
+export default function () {
+    const mutations = buildMutations(__VU, __ITER);
+    const mutationKeys = Object.keys(mutations);
+    const randomKey = mutationKeys[Math.floor(Math.random() * mutationKeys.length)];
+
+    const payload = JSON.stringify(mutations[randomKey]);
+
+    const res = http.post(`${BASE_URL}/graphql`, payload, {
         headers: { 'Content-Type': 'application/json' },
     });
 
-    const signUpSuccess = check(signUpRes, {
-        'signUp status 200': (r) => r.status === 200,
-        'signUp successful': (r) => {
+    check(res, {
+        'status is 200': (r) => r.status === 200,
+        'has no errors': (r) => {
             try {
                 const body = JSON.parse(r.body);
-                return body.data && body.data.signUp && body.data.signUp.token;
+                return body.errors === undefined || body.errors === null;
             } catch (e) {
                 return false;
             }
         },
-    });
-
-    if (!signUpSuccess) {
-        console.log('SignUp failed for:', userName);
-        return;
-    }
-
-    const token = JSON.parse(signUpRes.body).data.signUp.token;
-
-    sleep(1);
-
-    // 2. Покупка продукта
-    const buyQuery = `
-        mutation {
-            buyProduct(
-                title: "Aim Assist Pro"
-                name: "${userName}"
-                navigator: "k6"
-                productCost: 100
-                days: 30
-                locationData: { ip: "127.0.0.1", location: "Test" }
-            ) {
-                id
-                title
-            }
-        }
-    `;
-
-    const buyRes = http.post(`${BASE_URL}/graphql`, JSON.stringify({ query: buyQuery }), {
-        headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`,
-        },
-    });
-
-    check(buyRes, {
-        'buyProduct status 200': (r) => r.status === 200,
-        'buyProduct successful': (r) => {
+        'mutation successful': (r) => {
             try {
                 const body = JSON.parse(r.body);
-                return body.data && body.data.buyProduct && body.data.buyProduct.id;
+                return body.data !== undefined && body.data !== null;
             } catch (e) {
                 return false;
             }

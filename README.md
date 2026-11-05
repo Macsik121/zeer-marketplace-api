@@ -1,4 +1,4 @@
-# Baseline Testing Guide
+# Baseline Testing Guide (ЛР0)
 
 Этот документ описывает процесс подготовки и выполнения baseline-замеров для ЛР0.
 
@@ -6,7 +6,7 @@
 
 - Docker и Docker Compose
 - k6 (инструмент нагрузочного тестирования)
-- Node.js 14+
+- Node.js 14+ (для локальной разработки)
 
 ### Установка k6
 
@@ -14,10 +14,36 @@
 # Windows (через Chocolatey)
 choco install k6
 
-# Или скачайте с https://k6.io/docs/getting-started/installation/
+# Или скачайте с https://grafana.com/docs/k6/latest/set-up/install-k6/
 ```
 
-## Шаг 1: Запуск окружения
+## Быстрый старт (полный запуск)
+
+```bash
+# 1. Запуск PostgreSQL и API
+docker-compose up -d
+
+# 2. Проверка статуса контейнеров
+docker-compose ps
+
+# 3. Генерация тестовых данных (внутри контейнера)
+docker exec zeer_api node scripts/seed.js
+
+# 4. Проверка работы GraphQL API
+# Открой в браузере: http://localhost:3000/graphql
+# Примеры запросов см. в файле graphql-queries.md
+```
+
+Ожидаемый результат после seed-скрипта:
+- 50,000 пользователей
+- ~16,666 подписок
+- 300 ключей (по 100 на продукт)
+- 60 промокодов (по 20 на продукт)
+- 5,000 записей логов
+
+## Подробное описание шагов
+
+### Шаг 1: Запуск окружения
 
 ```bash
 # Запуск PostgreSQL и API
@@ -30,26 +56,39 @@ docker-compose ps
 docker-compose logs -f api
 ```
 
-## Шаг 2: Генерация тестовых данных
+**Важно:** При первом запуске Docker создаёт volumes и инициализирует БД скриптом `db_design.sql`.
 
+### Шаг 2: Генерация тестовых данных
+
+**Правильный способ (внутри контейнера):**
 ```bash
-# Установка зависимостей (если не установлены)
-npm install
-
-# Запуск seed-скрипта (генерация 50k пользователей)
-node scripts/seed.js
+docker exec zeer_api node scripts/seed.js
 ```
 
-Ожидаемый результат:
-- 50,000 пользователей
-- ~16,000 подписок
-- 300 ключей (по 100 на продукт)
-- 60 промокодов (по 20 на продукт)
-- 5,000 записей логов
+**Почему так:**
+- Seed-скрипт запускается внутри контейнера, где есть прямой доступ к PostgreSQL
+- Избегаем проблем с аутентификацией PostgreSQL 15 (scram-sha-256)
+- Не требует установки зависимостей локально
 
-## Шаг 3: Нагрузочное тестирование
+### Шаг 3: Проверка данных через GraphQL
 
-### Сценарий S1: 100% чтение
+```bash
+# Открой GraphQL Playground в браузере
+# http://localhost:3000/graphql
+```
+
+**Примеры запросов см. в файле `graphql-queries.md`**
+
+### Шаг 4: Нагрузочное тестирование
+
+**Важно:** k6 должен быть установлен на хост-машине (не в контейнере).
+
+```bash
+# Проверь, что API отвечает
+curl http://localhost:3000/graphql -X POST -H "Content-Type: application/json" -d '{"query":"{ getProducts { id title }}"}'
+```
+
+#### Сценарий S1: 100% чтение
 
 ```bash
 k6 run scripts/k6/s1-read.js
@@ -61,7 +100,7 @@ k6 run scripts/k6/s1-read.js
 - p99 latency < 2000ms
 - Error rate < 5%
 
-### Сценарий S2: 100% запись
+#### Сценарий S2: 100% запись
 
 ```bash
 k6 run scripts/k6/s2-write.js
@@ -73,15 +112,15 @@ k6 run scripts/k6/s2-write.js
 - p99 latency < 3000ms
 - Error rate < 10%
 
-### Сценарий S3: смешанный (80% чтение / 20% запись)
+#### Сценарий S3: смешанный (80% чтение / 20% запись)
 
 ```bash
 k6 run scripts/k6/s3-mixed.js
 ```
 
-## Шаг 4: Сбор метрик
+### Шаг 5: Сбор метрик
 
-### Docker Stats
+#### Docker Stats
 
 Во время тестирования в отдельном терминале:
 
@@ -103,9 +142,9 @@ k6 автоматически выводит:
 - `http_req_failed`: процент ошибок
 - `iteration_duration`: время полной итерации
 
-## Шаг 5: Сохранение результатов
+### Шаг 6: Сохранение результатов
 
-Создайте файл `baseline-results.md` с результатами:
+Создай файл `baseline-results.md` с результатами:
 
 ```markdown
 # Baseline Results (ЛР0)
@@ -115,8 +154,9 @@ Environment:
   - OS: Windows 11
   - CPU: [ваш CPU]
   - RAM: [ваш RAM]
-  - Node: v22.23.2
+  - Node: v14.x
   - PostgreSQL: 15-alpine
+  - Docker Desktop: [версия]
 
 ## S1: 100% Read
 - Throughput: [запросов/сек]
@@ -134,44 +174,110 @@ Environment:
 [аналогично]
 ```
 
-## Остановка окружения
+## Управление окружением
+
+### Остановка контейнеров
 
 ```bash
-# Остановка контейнеров
+# Остановка (данные сохраняются)
 docker-compose down
 
-# С удалением данных (для полного сброса)
+# Остановка с удалением данных (полный сброс)
 docker-compose down -v
+
+# Перезапуск
+docker-compose restart
+```
+
+### Пересборка контейнеров
+
+```bash
+# После изменения Dockerfile или package.json
+docker-compose build --no-cache api
+docker-compose up -d
+```
+
+### Просмотр логов
+
+```bash
+# Все логи
+docker-compose logs -f
+
+# Только API
+docker-compose logs -f api
+
+# Только PostgreSQL
+docker-compose logs -f postgres
 ```
 
 ## Troubleshooting
 
+### Ошибка "Cannot find module 'util/types'"
+
+**Причина:** Версия `pg` несовместима с Node 14.
+
+**Решение:** В `package.json` указана фиксированная версия `pg@8.7.1`. Пересобери контейнер:
+```bash
+docker-compose build --no-cache api
+docker-compose up -d
+```
+
+### Ошибка аутентификации PostgreSQL
+
+**Причина:** PostgreSQL 15 использует scram-sha-256 по умолчанию.
+
+**Решение:** Используй `docker exec` для запуска скриптов внутри контейнера:
+```bash
+docker exec zeer_api node scripts/seed.js
+```
+
 ### Ошибка подключения к БД
 
 ```bash
-# Проверьте, что PostgreSQL запущен
+# Проверь, что PostgreSQL запущен
 docker-compose ps postgres
 
-# Проверьте логи
+# Проверь логи
 docker-compose logs postgres
+
+# Проверь подключение из контейнера API
+docker exec zeer_api node -e "require('dotenv').config(); const {Pool} = require('pg'); const p = new Pool({connectionString: process.env.DATABASE_URL}); p.query('SELECT 1').then(() => console.log('OK')).catch(console.error)"
 ```
 
 ### Медленные запросы
 
-```sql
--- Подключитесь к БД
-docker exec -it zeer_postgres psql -U postgres -d zeer_db
+```bash
+# Подключись к БД
+docker exec zeer_postgres psql -U postgres -d zeer_db
 
--- Проверьте индексы
+-- Проверь индексы
 \di
 
--- Проверьте статистику запросов
+-- Проверь статистику запросов
 SELECT * FROM pg_stat_statements ORDER BY total_time DESC LIMIT 10;
 ```
 
 ### Высокое потребление памяти
 
 ```bash
-# Проверьте лимиты в docker-compose.yml
-# При необходимости увеличьте memory limits
+# Проверь лимиты в docker-compose.yml
+# При необходимости увеличь memory limits
+```
+
+### Полный сброс окружения
+
+Если что-то сломалось, всегда можно начать с чистого листа:
+
+```bash
+# Остановить и удалить всё
+docker-compose down -v
+
+# Пересобрать с нуля
+docker-compose build --no-cache
+
+# Запустить
+docker-compose up -d
+
+# Генерация данных
+docker exec zeer_api node scripts/seed.js
 ```

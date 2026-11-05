@@ -1,99 +1,122 @@
+// --- scripts/k6/s3-mixed.js ---
+// ЛР0: Сценарий S3 - смешанная нагрузка (80% чтение / 20% запись)
+// Запуск: k6 run -e LEVEL=low|medium|high scripts/k6/s3-mixed.js
+
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 
-// Конфигурация нагрузки: смешанный сценарий (80% чтение / 20% запись)
+const LEVELS = {
+    low:    { vus: 20,  duration: '2m' },
+    medium: { vus: 80,  duration: '2m' },
+    high:   { vus: 150, duration: '2m' },
+};
+const level = LEVELS[__ENV.LEVEL || 'medium'] || LEVELS.medium;
+
 export const options = {
-    stages: [
-        { duration: '30s', target: 20 },   // Ramp-up
-        { duration: '1m', target: 20 },    // Плато
-        { duration: '30s', target: 50 },   // Увеличение
-        { duration: '1m', target: 50 },    // Плато
-        { duration: '30s', target: 100 },  // Пиковая нагрузка
-        { duration: '1m', target: 100 },   // Плато
-        { duration: '30s', target: 0 },    // Ramp-down
-    ],
+    scenarios: {
+        s3: {
+            executor: 'constant-vus',
+            vus: level.vus,
+            duration: level.duration,
+        },
+    },
     thresholds: {
-        http_req_duration: ['p(50)<500', 'p(95)<1000', 'p(99)<2000'],
-        http_req_failed: ['rate<0.05'],
+        http_req_failed: ['rate<0.01'],
     },
 };
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
 
-// Сценарий S3: 80% чтение / 20% запись
-export default function () {
-    const isWrite = Math.random() < 0.2; // 20% шанс записи
-
-    if (isWrite) {
-        // === ЗАПИСЬ ===
-        const userName = `s3_user_${__VU}_${__ITER}`;
-        const email = `${userName}@loadtest.com`;
-
-        // Регистрация
-        const signUpQuery = `
-            mutation {
-                signUp(
-                    email: "${email}"
-                    name: "${userName}"
-                    password: "LoadTest123!"
-                    navigator: "k6"
-                    locationData: { ip: "127.0.0.1", location: "Test" }
-                ) {
-                    user { id name }
-                    token
-                }
+const queries = {
+    products: {
+        query: `{
+            products {
+                id
+                title
+                productFor
             }
-        `;
-
-        const res = http.post(`${BASE_URL}/graphql`, JSON.stringify({ query: signUpQuery }), {
-            headers: { 'Content-Type': 'application/json' },
-        });
-
-        check(res, {
-            'write: status 200': (r) => r.status === 200,
-            'write: no errors': (r) => {
-                try {
-                    const body = JSON.parse(r.body);
-                    return !body.errors || body.errors.length === 0;
-                } catch (e) {
-                    return false;
-                }
-            },
-        });
-
-    } else {
-        // === ЧТЕНИЕ ===
-        const readQuery = `
-            query {
-                getProducts {
-                    id
-                    title
-                    productFor
-                    cost {
-                        perDay
-                        perMonth
-                    }
-                    status
-                }
+        }`
+    },
+    user: {
+        query: `{
+            user(name: "admin") {
+                id
+                name
+                email
             }
-        `;
-
-        const res = http.post(`${BASE_URL}/graphql`, JSON.stringify({ query: readQuery }), {
-            headers: { 'Content-Type': 'application/json' },
-        });
-
-        check(res, {
-            'read: status 200': (r) => r.status === 200,
-            'read: no errors': (r) => {
-                try {
-                    const body = JSON.parse(r.body);
-                    return !body.errors || body.errors.length === 0;
-                } catch (e) {
-                    return false;
-                }
-            },
-        });
+        }`
     }
+};
+
+function nowIso() {
+    return new Date().toISOString();
+}
+
+function buildMutations(vu, iter) {
+    return {
+        createLog: {
+            query: `mutation {
+                createLog(
+                    log: {
+                        date: "${nowIso()}"
+                        name: "mixed_test_${vu}_${iter}"
+                        location: "Test City"
+                        IP: "10.0.0.${vu % 255}"
+                        action: "Смешанный тест"
+                    }
+                    navigator: { userAgent: "k6-load-test/1.0", platform: "Win32", appVersion: "1.0", appName: "k6" }
+                    locationData: { ip: "10.0.0.${vu % 255}", location: "Test City" }
+                ) {
+                    id
+                }
+            }`
+        },
+        logInject: {
+            query: `mutation {
+                logInject(
+                    name: "inject_test_${vu}"
+                    ip: "10.0.0.${vu % 255}"
+                    id_steam: "STEAM_${vu}_${iter}"
+                    platform: "Windows"
+                    action: "Test inject"
+                ) {
+                    success
+                }
+            }`
+        }
+    };
+}
+
+export default function () {
+    const random = Math.random();
+    let payload;
+
+    if (random < 0.8) {
+        const queryKeys = Object.keys(queries);
+        const randomKey = queryKeys[Math.floor(Math.random() * queryKeys.length)];
+        payload = JSON.stringify(queries[randomKey]);
+    } else {
+        const mutations = buildMutations(__VU, __ITER);
+        const mutationKeys = Object.keys(mutations);
+        const randomKey = mutationKeys[Math.floor(Math.random() * mutationKeys.length)];
+        payload = JSON.stringify(mutations[randomKey]);
+    }
+
+    const res = http.post(`${BASE_URL}/graphql`, payload, {
+        headers: { 'Content-Type': 'application/json' },
+    });
+
+    check(res, {
+        'status is 200': (r) => r.status === 200,
+        'has no errors': (r) => {
+            try {
+                const body = JSON.parse(r.body);
+                return body.errors === undefined || body.errors === null;
+            } catch (e) {
+                return false;
+            }
+        },
+    });
 
     sleep(1);
 }

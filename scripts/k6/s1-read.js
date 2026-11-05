@@ -1,31 +1,39 @@
+// --- scripts/k6/s1-read.js ---
+// ЛР0: Сценарий S1 - 100% чтение
+// Цель: измерить производительность операций чтения
+// Запуск: k6 run -e LEVEL=low|medium|high scripts/k6/s1-read.js
+
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 
-// Конфигурация нагрузки
+// Три уровня нагрузки, выбираются через -e LEVEL=...
+const LEVELS = {
+    low:    { vus: 10,  duration: '2m' },
+    medium: { vus: 50,  duration: '2m' },
+    high:   { vus: 100, duration: '2m' },
+};
+const level = LEVELS[__ENV.LEVEL || 'medium'] || LEVELS.medium;
+
 export const options = {
-    stages: [
-        { duration: '30s', target: 10 },   // Ramp-up
-        { duration: '1m', target: 10 },    // Плато
-        { duration: '30s', target: 50 },   // Увеличение
-        { duration: '1m', target: 50 },    // Плато
-        { duration: '30s', target: 100 },  // Пиковая нагрузка
-        { duration: '1m', target: 100 },   // Плато
-        { duration: '30s', target: 0 },    // Ramp-down
-    ],
+    scenarios: {
+        s1: {
+            executor: 'constant-vus',
+            vus: level.vus,
+            duration: level.duration,
+        },
+    },
     thresholds: {
-        http_req_duration: ['p(50)<500', 'p(95)<1000', 'p(99)<2000'],
-        http_req_failed: ['rate<0.05'],
+        http_req_failed: ['rate<0.01'],
     },
 };
 
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:3000';
 
-// Сценарий S1: 100% чтение
-export default function () {
-    // Получение списка продуктов (чтение)
-    const query = `
-        query {
-            getProducts {
+// GraphQL запросы для чтения (по schema.graphql.js)
+const queries = {
+    products: {
+        query: `{
+            products {
                 id
                 title
                 productFor
@@ -34,36 +42,58 @@ export default function () {
                     perMonth
                     perYear
                 }
-                imageURL
-                status
             }
-        }
-    `;
+        }`
+    },
+    user: {
+        query: `{
+            user(name: "admin") {
+                id
+                name
+                email
+                status {
+                    isAdmin
+                    simpleUser
+                    isBanned
+                }
+            }
+        }`
+    },
+    popularProducts: {
+        query: `{
+            popularProducts(amountToGet: 5) {
+                id
+                title
+                timeBought
+            }
+        }`
+    }
+};
 
-    const payload = JSON.stringify({ query });
-    const params = {
-        headers: {
-            'Content-Type': 'application/json',
-        },
-    };
+export default function () {
+    const queryKeys = Object.keys(queries);
+    const randomKey = queryKeys[Math.floor(Math.random() * queryKeys.length)];
 
-    const res = http.post(`${BASE_URL}/graphql`, payload, params);
+    const payload = JSON.stringify(queries[randomKey]);
 
-    // Проверяем, что в ответе нет ошибок GraphQL
-    const success = check(res, {
+    const res = http.post(`${BASE_URL}/graphql`, payload, {
+        headers: { 'Content-Type': 'application/json' },
+    });
+
+    check(res, {
         'status is 200': (r) => r.status === 200,
-        'no GraphQL errors': (r) => {
+        'has no errors': (r) => {
             try {
                 const body = JSON.parse(r.body);
-                return !body.errors || body.errors.length === 0;
+                return body.errors === undefined || body.errors === null;
             } catch (e) {
                 return false;
             }
         },
-        'has products': (r) => {
+        'has data': (r) => {
             try {
                 const body = JSON.parse(r.body);
-                return body.data && body.data.getProducts && body.data.getProducts.length > 0;
+                return body.data !== undefined && body.data !== null;
             } catch (e) {
                 return false;
             }

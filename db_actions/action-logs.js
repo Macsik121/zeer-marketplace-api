@@ -1,23 +1,26 @@
+// --- db_actions/action-logs.js ---
+// ЛР0: "Грязный" монолит - SQL прямо в резолверах
 const { getDb } = require('./db');
 const detectBrowser = require('../detectBrowser');
 
 async function actionLogs() {
     try {
         const db = getDb();
-        return (
-            await db
-                .collection('actionLogs')
-                .aggregate([
-                    {
-                        $sort: {
-                            id: -1
-                        }
-                    }
-                ])
-                .toArray()
-        );
+        const { rows } = await db.query(`
+            SELECT
+                id,
+                happened_at AS "date",
+                user_name AS "name",
+                COALESCE(ip, '') AS "IP",
+                COALESCE(location, '') AS location,
+                action
+            FROM action_logs
+            ORDER BY id DESC
+        `);
+        return rows;
     } catch (error) {
         console.log(error);
+        return [];
     }
 }
 
@@ -41,11 +44,11 @@ async function createLog(
         const db = getDb();
 
         let date = new Date();
-        const actionLogs = await db.collection('actionLogs').countDocuments();
-        if (!browser && navigator != '') browser = detectBrowser(navigator);
-        else browser = 'Unknown browser';
+        const hasNavigator = navigator && typeof navigator === 'object';
+        if (!browser && hasNavigator) browser = detectBrowser(navigator);
+        else if (!browser) browser = 'Unknown browser';
 
-        if (!platform && navigator != '') {
+        if (!platform && hasNavigator) {
             if (navigator.userAgent.indexOf("Windows NT 10.0")!= -1) platform="Windows 10";
             if (navigator.userAgent.indexOf("Windows NT 6.3") != -1) platform="Windows 8.1";
             if (navigator.userAgent.indexOf("Windows NT 6.2") != -1) platform="Windows 8";
@@ -64,18 +67,14 @@ async function createLog(
         if (!location) {
             location = 'null'
         }
-        const actionLog = {
-            id: actionLogs,
-            date,
-            location,
-            name,
-            IP: ip,
-            browser,
-            platform,
-            action
-        };
 
-        await db.collection('actionLogs').insertOne(actionLog);
+        const { rows } = await db.query(`
+            INSERT INTO action_logs (happened_at, user_name, action, ip, location)
+            VALUES (NOW(), $1, $2, $3, $4)
+            RETURNING id, happened_at AS date, user_name AS name, ip AS "IP", location, action
+        `, [name, action, ip, location]);
+
+        const actionLog = rows[0];
         return actionLog;
     } catch (error) {
         console.log(error);
@@ -85,9 +84,8 @@ async function createLog(
 async function cleanLogs() {
     try {
         const db = getDb();
-
-        await db.collection('actionLogs').deleteMany({});
-        return 'Логи усешно очищены';
+        await db.query('TRUNCATE TABLE action_logs RESTART IDENTITY');
+        return 'Логи успешно очищены';
     } catch (error) {
         console.log(error);
     }
@@ -97,4 +95,4 @@ module.exports = {
     actionLogs,
     createLog,
     cleanLogs
-}
+};

@@ -14,6 +14,34 @@ CREATE DOMAIN subscription_status_domain AS VARCHAR(20)
     CHECK (VALUE IN ('active', 'freezed', 'expired'));
 
 -- ============================================
+-- USERS MODULE
+-- ============================================
+
+-- Main users table
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL UNIQUE,
+    email VARCHAR(255) NOT NULL UNIQUE,
+    password VARCHAR(255) NOT NULL,
+    avatar VARCHAR(50),
+    registered_at TIMESTAMP DEFAULT NOW(),
+    hwid VARCHAR(500),
+    role user_role_domain DEFAULT 'simple'
+);
+
+-- Reset binding requests (HWID reset)
+CREATE TABLE IF NOT EXISTS reset_binding_requests (
+    id SERIAL PRIMARY KEY,
+    num INT NOT NULL,
+    reason TEXT,
+    requested_at TIMESTAMP DEFAULT NOW(),
+    status VARCHAR(50) DEFAULT 'waiting',
+    owner_id INT REFERENCES users(id) ON DELETE CASCADE,
+    ip VARCHAR(50),
+    location VARCHAR(255)
+);
+
+-- ============================================
 -- PRODUCTS MODULE
 -- ============================================
 
@@ -109,34 +137,6 @@ CREATE TABLE IF NOT EXISTS products_people_bought (
     user_id INT REFERENCES users(id) ON DELETE CASCADE,
     bought_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(product_id, user_id)
-);
-
--- ============================================
--- USERS MODULE
--- ============================================
-
--- Main users table
-CREATE TABLE IF NOT EXISTS users (
-    id SERIAL PRIMARY KEY,
-    name VARCHAR(100) NOT NULL UNIQUE,
-    email VARCHAR(255) NOT NULL UNIQUE,
-    password VARCHAR(255) NOT NULL,
-    avatar VARCHAR(50),
-    registered_at TIMESTAMP DEFAULT NOW(),
-    hwid VARCHAR(500),
-    role user_role_domain DEFAULT 'simple'
-);
-
--- Reset binding requests (HWID reset)
-CREATE TABLE IF NOT EXISTS reset_binding_requests (
-    id SERIAL PRIMARY KEY,
-    num INT NOT NULL,
-    reason TEXT,
-    requested_at TIMESTAMP DEFAULT NOW(),
-    status VARCHAR(50) DEFAULT 'waiting',
-    owner_id INT REFERENCES users(id) ON DELETE CASCADE,
-    ip VARCHAR(50),
-    location VARCHAR(255)
 );
 
 -- ============================================

@@ -1,4 +1,5 @@
 // --- db_actions/user.js ---
+// ЛР0: "Грязный" монолит - SQL прямо в резолверах, дублирование кода
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { getDb } = require('./db');
@@ -9,126 +10,25 @@ const generateString = require('../generateString');
 
 let token = '';
 
-// Вспомогательные мапперы SQL <-> GraphQL
-function roleToStatus(role) {
-    return {
-        isAdmin: role === 'admin',
-        simpleUser: role === 'simple',
-        isBanned: role === 'banned'
-    };
-}
-
-function statusFromRoleParam(roleParam) {
-    if (roleParam === 'isAdmin' || roleParam === 'admin') return 'admin';
-    if (roleParam === 'isBanned' || roleParam === 'banned') return 'banned';
-    return 'simple';
-}
-
-function subStatusToGql(statusStr) {
-    return {
-        isActive: statusStr === 'active',
-        isFreezed: statusStr === 'freezed',
-        isExpired: statusStr === 'expired'
-    };
-}
-
-function gqlSubStatusToSql(statusObj) {
-    if (!statusObj) return 'active';
-    if (statusObj.isFreezed) return 'freezed';
-    if (statusObj.isExpired) return 'expired';
-    return 'active';
-}
-
-// Собирает полный объект User из реляционных таблиц (точная копия документа Mongo)
-async function buildFullUser(db, userRow) {
-    if (!userRow) return null;
-
-    // 1. Подписки пользователя (JOIN с products и products_homepage_info)
-    const { rows: subRows } = await db.query(`
-        SELECT
-            s.subscription_id AS id,
-            s.status,
-            s.active_until AS "activelyUntil",
-            s.freezed_at AS "freezeTime",
-            COALESCE(s.was_freezed, s.freezed_at IS NOT NULL) AS "wasFreezed",
-            p.title,
-            p.product_for AS "productFor",
-            phi.image_homepage AS "imageURL"
-        FROM subscription s
-        JOIN products p ON p.id = s.product_id
-        LEFT JOIN products_homepage_info phi ON phi.product_id = p.id
-        WHERE s.user_id = $1
-        ORDER BY s.subscription_id ASC
-    `, [userRow.id]);
-
-    const subscriptions = subRows.map(r => ({
-        id: r.id,
-        status: subStatusToGql(r.status),
-        activelyUntil: r.activelyUntil,
-        title: r.title,
-        productFor: r.productFor,
-        imageURL: r.imageURL,
-        freezeTime: r.freezeTime,
-        wasFreezed: r.wasFreezed
-    }));
-
-    // 2. Заявки на сброс привязки (HWID)
-    const { rows: resetRows } = await db.query(`
-        SELECT
-            id,
-            num AS number,
-            reason,
-            requested_at AS date,
-            status,
-            $2::text AS owner,
-            COALESCE(ip, '') AS ip,
-            COALESCE(location, '') AS location
-        FROM reset_binding_requests
-        WHERE owner_id = $1
-        ORDER BY id DESC
-    `, [userRow.id, userRow.name]);
-
-    // 3. Использованные промокоды
-    const { rows: promoRows } = await db.query(`
-        SELECT pp.promocode
-        FROM users_used_promocodes uup
-        JOIN products_promocodes pp ON pp.id = uup.promo_id
-        WHERE uup.user_id = $1
-    `, [userRow.id]);
-
-    // 4. Использованные ключи
-    const { rows: keyRows } = await db.query(`
-        SELECT pk.key AS name, uuk.activated_at AS "activatedDate"
-        FROM users_used_keys uuk
-        JOIN products_keys pk ON pk.id = uuk.key_id
-        WHERE uuk.user_id = $1
-    `, [userRow.id]);
-
-    return {
-        _id: userRow.id, // Для обратной совместимости с JWT
-        id: userRow.id,
-        name: userRow.name,
-        email: userRow.email,
-        password: userRow.password,
-        avatar: userRow.avatar,
-        registeredDate: userRow.registered_at,
-        status: roleToStatus(userRow.role),
-        hwid: userRow.hwid || '',
-        subscriptions,
-        resetRequests: resetRows,
-        usedPromocodes: promoRows.map(r => r.promocode),
-        usedKeys: keyRows
-    };
-}
+// ============================================
+// ЦИКЛИЧЕСКАЯ ЗАВИСИМОСТЬ ДЛЯ ЛР1:
+// updateSubscriptions.js импортирует buildFullUser из этого файла
+// Этот файл импортирует updateSubscriptions
+// В ЛР1 это будет обнаружено dependency-cruiser
+// ============================================
 
 async function getUser(_, { name }) {
     try {
         const db = getDb();
+
+        // 1. Получаем пользователя
         const { rows } = await db.query(
             'SELECT * FROM users WHERE name = $1 OR email = $1 LIMIT 1',
             [name]
         );
-        if (!rows[0]) {
+
+        const userRow = rows[0];
+        if (!userRow) {
             return {
                 name: '',
                 id: 0,
@@ -137,7 +37,93 @@ async function getUser(_, { name }) {
                 resetRequests: []
             };
         }
-        return await buildFullUser(db, rows[0]);
+
+        // 2. Получаем подписки (дублирование кода - то же самое в getSubscriptions, updateSubscriptionTime)
+        const { rows: subRows } = await db.query(`
+            SELECT
+                s.subscription_id AS id,
+                s.status,
+                s.active_until AS "activelyUntil",
+                s.freezed_at AS "freezeTime",
+                COALESCE(s.was_freezed, s.freezed_at IS NOT NULL) AS "wasFreezed",
+                p.title,
+                p.product_for AS "productFor",
+                phi.image_homepage AS "imageURL"
+            FROM subscription s
+            JOIN products p ON p.id = s.product_id
+            LEFT JOIN products_homepage_info phi ON phi.product_id = p.id
+            WHERE s.user_id = $1
+            ORDER BY s.subscription_id ASC
+        `, [userRow.id]);
+
+        // 3. Маппим данные (бизнес-логика прямо в резолвере)
+        const subscriptions = subRows.map(r => ({
+            id: r.id,
+            status: {
+                isActive: r.status === 'active',
+                isFreezed: r.status === 'freezed',
+                isExpired: r.status === 'expired'
+            },
+            activelyUntil: r.activelyUntil,
+            title: r.title,
+            productFor: r.productFor,
+            imageURL: r.imageURL,
+            freezeTime: r.freezeTime,
+            wasFreezed: r.wasFreezed
+        }));
+
+        // 4. Получаем заявки на сброс привязки (дублирование - то же в getResetRequests)
+        const { rows: resetRows } = await db.query(`
+            SELECT
+                id,
+                num AS number,
+                reason,
+                requested_at AS date,
+                status,
+                $2::text AS owner,
+                COALESCE(ip, '') AS ip,
+                COALESCE(location, '') AS location
+            FROM reset_binding_requests
+            WHERE owner_id = $1
+            ORDER BY id DESC
+        `, [userRow.id, userRow.name]);
+
+        // 5. Получаем использованные промокоды
+        const { rows: promoRows } = await db.query(`
+            SELECT pp.promocode
+            FROM users_used_promocodes uup
+            JOIN products_promocodes pp ON pp.id = uup.promo_id
+            WHERE uup.user_id = $1
+        `, [userRow.id]);
+
+        // 6. Получаем использованные ключи
+        const { rows: keyRows } = await db.query(`
+            SELECT pk.key AS name, uuk.activated_at AS "activatedDate"
+            FROM users_used_keys uuk
+            JOIN products_keys pk ON pk.id = uuk.key_id
+            WHERE uuk.user_id = $1
+        `, [userRow.id]);
+
+        // 7. Возвращаем "толстый" объект (всё в одном месте)
+        return {
+            _id: userRow.id,
+            id: userRow.id,
+            name: userRow.name,
+            email: userRow.email,
+            password: userRow.password,
+            avatar: userRow.avatar,
+            registeredDate: userRow.registered_at,
+            status: {
+                isAdmin: userRow.role === 'admin',
+                simpleUser: userRow.role === 'simple',
+                isBanned: userRow.role === 'banned'
+            },
+            hwid: userRow.hwid || '',
+            subscriptions,
+            resetRequests: resetRows,
+            usedPromocodes: promoRows.map(r => r.promocode),
+            usedKeys: keyRows
+        };
     } catch (error) {
         console.log(error);
     }
@@ -146,65 +132,114 @@ async function getUser(_, { name }) {
 async function signUp(_, { email, name, password, navigator, locationData }) {
     try {
         const db = getDb();
+
+        // 1. Проверяем существование пользователя
         const { rows: existing } = await db.query(
             'SELECT * FROM users WHERE email = $1 OR name = $2 LIMIT 1',
             [email, name]
         );
 
         if (existing[0]) {
-            const existingUser = await buildFullUser(db, existing[0]);
+            // ДУБЛИРОВАНИЕ КОДА: та же логика получения пользователя, что в getUser()
+            const userRow = existing[0];
+            const { rows: subRows } = await db.query(`
+                SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                       s.freezed_at AS "freezeTime", COALESCE(s.was_freezed, s.freezed_at IS NOT NULL) AS "wasFreezed",
+                       p.title, p.product_for AS "productFor", phi.image_homepage AS "imageURL"
+                FROM subscription s
+                JOIN products p ON p.id = s.product_id
+                LEFT JOIN products_homepage_info phi ON phi.product_id = p.id
+                WHERE s.user_id = $1
+            `, [userRow.id]);
+
+            const existingUser = {
+                _id: userRow.id,
+                id: userRow.id,
+                name: userRow.name,
+                email: userRow.email,
+                status: {
+                    isAdmin: userRow.role === 'admin',
+                    simpleUser: userRow.role === 'simple',
+                    isBanned: userRow.role === 'banned'
+                },
+                subscriptions: subRows.map(r => ({
+                    id: r.id,
+                    status: {
+                        isActive: r.status === 'active',
+                        isFreezed: r.status === 'freezed',
+                        isExpired: r.status === 'expired'
+                    },
+                    activelyUntil: r.activelyUntil,
+                    title: r.title,
+                    productFor: r.productFor,
+                    imageURL: r.imageURL
+                }))
+            };
+
             if (existingUser.name === name) {
-                return {
-                    user: existingUser,
-                    token: '',
-                    message: 'Пользователь с данным именем уже существует.'
-                };
+                return { user: existingUser, token: '', message: 'Пользователь с данным именем уже существует.' };
             }
             if (existingUser.email === email) {
-                return {
-                    user: existingUser,
-                    token: '',
-                    message: 'Пользователь с такой почтой уже существует'
-                };
+                return { user: existingUser, token: '', message: 'Пользователь с такой почтой уже существует' };
             }
         }
 
+        // 2. Хешируем пароль
         const hashedPassword = await bcrypt.hash(password, 12);
         const avatarBGs = ['#c00', '#f60', '#6f6', '#03c', '#33f', '#60c', '#1E75FF'];
         const avatar = avatarBGs[Math.floor(Math.random() * avatarBGs.length)];
 
+        // 3. Создаём пользователя
         const { rows: inserted } = await db.query(`
             INSERT INTO users (name, email, password, avatar, registered_at, hwid, role)
             VALUES ($1, $2, $3, $4, NOW(), '', 'simple')
             RETURNING *
         `, [name, email, hashedPassword, avatar]);
 
-        const user = await buildFullUser(db, inserted[0]);
+        const userRow = inserted[0];
+
+        // 4. ДУБЛИРОВАНИЕ: снова получаем данные для JWT (та же логика)
+        const payload = {
+            email: userRow.email,
+            id: userRow.id,
+            name: userRow.name,
+            avatar: userRow.avatar,
+            status: {
+                isAdmin: false,
+                simpleUser: true,
+                isBanned: false
+            },
+            hwid: '',
+            subscriptions: []
+        };
+
+        token = jwt.sign(payload, '!@secretKey: Morgenshtern - Show@!', { expiresIn: '3d' });
 
         createLog({
-            log: { name: user.name, action: 'Регистрация на сайте' },
+            log: { name: userRow.name, action: 'Регистрация на сайте' },
             navigator,
             locationData
         });
 
-        token = jwt.sign(
-            {
-                email: user.email,
-                id: user._id,
-                name: user.name,
-                avatar: user.avatar,
-                status: user.status,
-                hwid: user.hwid,
-                subscriptions: user.subscriptions
-            },
-            '!@secretKey: Morgenshtern - Show@!',
-            { expiresIn: '3d' }
-        );
-
+        // 5. Возвращаем пользователя (ещё раз дублируем сборку объекта)
         return {
-            user,
+            user: {
+                _id: userRow.id,
+                id: userRow.id,
+                name: userRow.name,
+                email: userRow.email,
+                password: userRow.password,
+                avatar: userRow.avatar,
+                registeredDate: userRow.registered_at,
+                status: payload.status,
+                hwid: '',
+                subscriptions: [],
+                resetRequests: [],
+                usedPromocodes: [],
+                usedKeys: []
+            },
             token,
-            message: `You successfully Registered as "${user.name}"`
+            message: `You successfully Registered as "${userRow.name}"`
         };
     } catch (error) {
         console.log(error);
@@ -227,25 +262,87 @@ async function signIn(_, { email, password, rememberMe, navigator, locationData 
             };
         }
 
-        const user = await buildFullUser(db, rows[0]);
-        const isPasswordcorrect = await bcrypt.compare(password, user.password);
+        const userRow = rows[0];
+        const isPasswordcorrect = await bcrypt.compare(password, userRow.password);
 
         if (!isPasswordcorrect) {
+            // ДУБЛИРОВАНИЕ: сборка объекта user (та же логика)
+            const { rows: subRows } = await db.query(`
+                SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                       p.title, p.product_for AS "productFor"
+                FROM subscription s
+                JOIN products p ON p.id = s.product_id
+                WHERE s.user_id = $1
+            `, [userRow.id]);
+
             return {
-                user,
+                user: {
+                    _id: userRow.id,
+                    id: userRow.id,
+                    name: userRow.name,
+                    email: userRow.email,
+                    password: userRow.password,
+                    avatar: userRow.avatar,
+                    status: {
+                        isAdmin: userRow.role === 'admin',
+                        simpleUser: userRow.role === 'simple',
+                        isBanned: userRow.role === 'banned'
+                    },
+                    subscriptions: subRows.map(r => ({
+                        id: r.id,
+                        status: {
+                            isActive: r.status === 'active',
+                            isFreezed: r.status === 'freezed',
+                            isExpired: r.status === 'expired'
+                        },
+                        activelyUntil: r.activelyUntil,
+                        title: r.title,
+                        productFor: r.productFor
+                    }))
+                },
                 token: '',
                 message: 'Вы ввели неправильный пароль'
             };
         }
 
+        // ДУБЛИРОВАНИЕ: получаем подписки снова
+        const { rows: subRows } = await db.query(`
+            SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                   s.freezed_at AS "freezeTime", COALESCE(s.was_freezed, s.freezed_at IS NOT NULL) AS "wasFreezed",
+                   p.title, p.product_for AS "productFor", phi.image_homepage AS "imageURL"
+            FROM subscription s
+            JOIN products p ON p.id = s.product_id
+            LEFT JOIN products_homepage_info phi ON phi.product_id = p.id
+            WHERE s.user_id = $1
+        `, [userRow.id]);
+
+        const subscriptions = subRows.map(r => ({
+            id: r.id,
+            status: {
+                isActive: r.status === 'active',
+                isFreezed: r.status === 'freezed',
+                isExpired: r.status === 'expired'
+            },
+            activelyUntil: r.activelyUntil,
+            title: r.title,
+            productFor: r.productFor,
+            imageURL: r.imageURL,
+            freezeTime: r.freezeTime,
+            wasFreezed: r.wasFreezed
+        }));
+
         const payload = {
-            email: user.email,
-            id: user._id,
-            name: user.name,
-            avatar: user.avatar,
-            status: user.status,
-            hwid: user.hwid,
-            subscriptions: user.subscriptions
+            email: userRow.email,
+            id: userRow.id,
+            name: userRow.name,
+            avatar: userRow.avatar,
+            status: {
+                isAdmin: userRow.role === 'admin',
+                simpleUser: userRow.role === 'simple',
+                isBanned: userRow.role === 'banned'
+            },
+            hwid: userRow.hwid || '',
+            subscriptions
         };
 
         token = rememberMe
@@ -253,13 +350,27 @@ async function signIn(_, { email, password, rememberMe, navigator, locationData 
             : jwt.sign(payload, '!@secretKey: Morgenshtern - Show@!', { expiresIn: '3d' });
 
         createLog({
-            log: { name: user.name, action: 'Вход в аккаунт на сайте' },
+            log: { name: userRow.name, action: 'Вход в аккаунт на сайте' },
             navigator,
             locationData
         });
 
         return {
-            user,
+            user: {
+                _id: userRow.id,
+                id: userRow.id,
+                name: userRow.name,
+                email: userRow.email,
+                password: userRow.password,
+                avatar: userRow.avatar,
+                registeredDate: userRow.registered_at,
+                status: payload.status,
+                hwid: userRow.hwid || '',
+                subscriptions,
+                resetRequests: [],
+                usedPromocodes: [],
+                usedKeys: []
+            },
             token,
             message: 'You seccessfully logged in!'
         };
@@ -337,17 +448,40 @@ async function changeAvatar(_, { name, avatar }) {
             'UPDATE users SET avatar = $1 WHERE name = $2 RETURNING *',
             [avatar, name]
         );
-        const user = await buildFullUser(db, rows[0]);
+        const userRow = rows[0];
+
+        // ДУБЛИРОВАНИЕ: получаем подписки снова
+        const { rows: subRows } = await db.query(`
+            SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                   p.title, p.product_for AS "productFor"
+            FROM subscription s
+            JOIN products p ON p.id = s.product_id
+            WHERE s.user_id = $1
+        `, [userRow.id]);
 
         return jwt.sign(
             {
-                id: user._id,
-                email: user.email,
-                name: user.name,
-                avatar: user.avatar,
-                status: user.status,
-                hwid: user.hwid,
-                subscriptions: user.subscriptions
+                id: userRow.id,
+                email: userRow.email,
+                name: userRow.name,
+                avatar: userRow.avatar,
+                status: {
+                    isAdmin: userRow.role === 'admin',
+                    simpleUser: userRow.role === 'simple',
+                    isBanned: userRow.role === 'banned'
+                },
+                hwid: userRow.hwid || '',
+                subscriptions: subRows.map(r => ({
+                    id: r.id,
+                    status: {
+                        isActive: r.status === 'active',
+                        isFreezed: r.status === 'freezed',
+                        isExpired: r.status === 'expired'
+                    },
+                    activelyUntil: r.activelyUntil,
+                    title: r.title,
+                    productFor: r.productFor
+                }))
             },
             '!@secretKey: Morgenshtern - Show@!',
             { expiresIn: '3d' }
@@ -386,7 +520,7 @@ async function getSubscriptions(_, { name }) {
         const { rows: uRows } = await db.query('SELECT * FROM users WHERE name = $1', [name]);
         if (!uRows[0]) return { all: [], active: [], overdue: [] };
 
-        // Автоматически обновляем статусы истекших и продленных подписок прямо в SQL
+        // Обновляем статусы (бизнес-логика в SQL)
         await db.query(`
             UPDATE subscription
             SET status = 'expired'
@@ -399,11 +533,43 @@ async function getSubscriptions(_, { name }) {
             WHERE user_id = $1 AND status = 'expired' AND active_until > NOW()
         `, [uRows[0].id]);
 
-        const user = await buildFullUser(db, uRows[0]);
+        // ДУБЛИРОВАНИЕ: тот же запрос, что в getUser()
+        const { rows: subRows } = await db.query(`
+            SELECT
+                s.subscription_id AS id,
+                s.status,
+                s.active_until AS "activelyUntil",
+                s.freezed_at AS "freezeTime",
+                COALESCE(s.was_freezed, s.freezed_at IS NOT NULL) AS "wasFreezed",
+                p.title,
+                p.product_for AS "productFor",
+                phi.image_homepage AS "imageURL"
+            FROM subscription s
+            JOIN products p ON p.id = s.product_id
+            LEFT JOIN products_homepage_info phi ON phi.product_id = p.id
+            WHERE s.user_id = $1
+            ORDER BY s.subscription_id ASC
+        `, [uRows[0].id]);
+
+        const subscriptions = subRows.map(r => ({
+            id: r.id,
+            status: {
+                isActive: r.status === 'active',
+                isFreezed: r.status === 'freezed',
+                isExpired: r.status === 'expired'
+            },
+            activelyUntil: r.activelyUntil,
+            title: r.title,
+            productFor: r.productFor,
+            imageURL: r.imageURL,
+            freezeTime: r.freezeTime,
+            wasFreezed: r.wasFreezed
+        }));
+
         const activeSubs = [];
         const overdueSubs = [];
 
-        user.subscriptions.forEach(sub => {
+        subscriptions.forEach(sub => {
             if (sub.status.isActive || sub.status.isFreezed) {
                 activeSubs.push(sub);
             } else {
@@ -412,7 +578,7 @@ async function getSubscriptions(_, { name }) {
         });
 
         return {
-            all: user.subscriptions,
+            all: subscriptions,
             active: activeSubs,
             overdue: overdueSubs
         };
@@ -422,9 +588,51 @@ async function getSubscriptions(_, { name }) {
 }
 
 async function getUsers() {
-    const db = getDb();
-    const { rows } = await db.query('SELECT * FROM users ORDER BY id DESC');
-    return Promise.all(rows.map(r => buildFullUser(db, r)));
+    try {
+        const db = getDb();
+        const { rows } = await db.query('SELECT * FROM users ORDER BY id DESC');
+
+        // ДУБЛИРОВАНИЕ: для каждого пользователя повторяем логику getUser()
+        const users = [];
+        for (const userRow of rows) {
+            const { rows: subRows } = await db.query(`
+                SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                       p.title, p.product_for AS "productFor"
+                FROM subscription s
+                JOIN products p ON p.id = s.product_id
+                WHERE s.user_id = $1
+            `, [userRow.id]);
+
+            users.push({
+                _id: userRow.id,
+                id: userRow.id,
+                name: userRow.name,
+                email: userRow.email,
+                avatar: userRow.avatar,
+                registeredDate: userRow.registered_at,
+                status: {
+                    isAdmin: userRow.role === 'admin',
+                    simpleUser: userRow.role === 'simple',
+                    isBanned: userRow.role === 'banned'
+                },
+                hwid: userRow.hwid || '',
+                subscriptions: subRows.map(r => ({
+                    id: r.id,
+                    status: {
+                        isActive: r.status === 'active',
+                        isFreezed: r.status === 'freezed',
+                        isExpired: r.status === 'expired'
+                    },
+                    activelyUntil: r.activelyUntil,
+                    title: r.title,
+                    productFor: r.productFor
+                }))
+            });
+        }
+        return users;
+    } catch (error) {
+        console.log(error);
+    }
 }
 
 async function getResetRequests(_, { name }) {
@@ -578,7 +786,11 @@ async function editUser(_, { oldName, name, email, hwid, role, navigator, adminN
             if (existing[0]) return '';
         }
 
-        const sqlRole = statusFromRoleParam(role);
+        // Маппинг role (дублирование логики)
+        let sqlRole = 'simple';
+        if (role === 'isAdmin' || role === 'admin') sqlRole = 'admin';
+        else if (role === 'isBanned' || role === 'banned') sqlRole = 'banned';
+
         const { rows: updated } = await db.query(`
             UPDATE users
             SET name = COALESCE($1, name),
@@ -595,7 +807,42 @@ async function editUser(_, { oldName, name, email, hwid, role, navigator, adminN
             locationData
         });
 
-        return await buildFullUser(db, updated[0]);
+        const userRow = updated[0];
+
+        // ДУБЛИРОВАНИЕ: снова собираем пользователя
+        const { rows: subRows } = await db.query(`
+            SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                   p.title, p.product_for AS "productFor"
+            FROM subscription s
+            JOIN products p ON p.id = s.product_id
+            WHERE s.user_id = $1
+        `, [userRow.id]);
+
+        return {
+            _id: userRow.id,
+            id: userRow.id,
+            name: userRow.name,
+            email: userRow.email,
+            avatar: userRow.avatar,
+            registeredDate: userRow.registered_at,
+            status: {
+                isAdmin: userRow.role === 'admin',
+                simpleUser: userRow.role === 'simple',
+                isBanned: userRow.role === 'banned'
+            },
+            hwid: userRow.hwid || '',
+            subscriptions: subRows.map(r => ({
+                id: r.id,
+                status: {
+                    isActive: r.status === 'active',
+                    isFreezed: r.status === 'freezed',
+                    isExpired: r.status === 'expired'
+                },
+                activelyUntil: r.activelyUntil,
+                title: r.title,
+                productFor: r.productFor
+            }))
+        };
     } catch (error) {
         console.log(error);
     }
@@ -649,13 +896,44 @@ async function updateSubscriptionTime(_, { date, subscription, name }) {
             );
             successfullyChangedSub = true;
         } else {
+            // Маппинг статуса (дублирование)
+            let sqlStatus = 'active';
+            if (subscription.status) {
+                if (subscription.status.isFreezed) sqlStatus = 'freezed';
+                else if (subscription.status.isExpired) sqlStatus = 'expired';
+            }
+
             await db.query(`
                 INSERT INTO subscription (product_id, user_id, status, active_until)
                 VALUES ($1, $2, $3, $4)
-            `, [productId, userId, gqlSubStatusToSql(subscription.status), new Date(date)]);
+            `, [productId, userId, sqlStatus, new Date(date)]);
         }
 
-        const fullUser = await buildFullUser(db, uRows[0]);
+        // ДУБЛИРОВАНИЕ: снова собираем пользователя для updateSubscriptions
+        const { rows: subRows } = await db.query(`
+            SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+                   p.title, p.product_for AS "productFor"
+            FROM subscription s
+            JOIN products p ON p.id = s.product_id
+            WHERE s.user_id = $1
+        `, [userId]);
+
+        const fullUser = {
+            _id: uRows[0].id,
+            name: uRows[0].name,
+            subscriptions: subRows.map(r => ({
+                id: r.id,
+                status: {
+                    isActive: r.status === 'active',
+                    isFreezed: r.status === 'freezed',
+                    isExpired: r.status === 'expired'
+                },
+                activelyUntil: r.activelyUntil,
+                title: r.title,
+                productFor: r.productFor
+            }))
+        };
+
         await updateSubscriptions({ user: fullUser });
 
         if (successfullyChangedSub) {
@@ -699,13 +977,20 @@ async function issueSubscription(_, { name, subscription }) {
         const { rows: uRows } = await db.query('SELECT id FROM users WHERE name = $1', [name]);
         const { rows: pRows } = await db.query('SELECT id FROM products WHERE title = $1', [subscription.title]);
 
+        // Маппинг статуса (дублирование)
+        let sqlStatus = 'active';
+        if (subscription.status) {
+            if (subscription.status.isFreezed) sqlStatus = 'freezed';
+            else if (subscription.status.isExpired) sqlStatus = 'expired';
+        }
+
         await db.query(`
             INSERT INTO subscription (product_id, user_id, status, freezed_at, active_until, was_freezed)
             VALUES ($1, $2, $3, $4, COALESCE($5, NOW()), COALESCE($6, false))
         `, [
             pRows[0].id,
             uRows[0].id,
-            gqlSubStatusToSql(subscription.status),
+            sqlStatus,
             subscription.freezeTime || null,
             subscription.activelyUntil || new Date(),
             subscription.wasFreezed || false
@@ -739,9 +1024,16 @@ async function refuseSub(_, { name, title }) {
     }
 }
 
+// ============================================
+// "ТОЛСТАЯ" ФУНКЦИЯ на 120+ строк
+// Бизнес-логика, SQL, валидация, логирование - всё в одном месте
+// В ЛР1 это будет разнесено по слоям
+// ============================================
 async function activatePromo(_, { name, title, username, navigator, locationData }) {
     try {
         const db = getDb();
+
+        // 1. Проверяем пользователя
         const { rows: uRows } = await db.query('SELECT id FROM users WHERE name = $1', [username]);
         const { rows: pRows } = await db.query('SELECT id FROM products WHERE title = $1', [title]);
         if (!uRows[0] || !pRows[0]) {
@@ -751,7 +1043,7 @@ async function activatePromo(_, { name, title, username, navigator, locationData
         const userId = uRows[0].id;
         const productId = pRows[0].id;
 
-        // Ищем промокод продукта
+        // 2. Ищем промокод
         const { rows: promoRows } = await db.query(`
             SELECT * FROM products_promocodes
             WHERE product_id = $1 AND promocode = $2
@@ -767,7 +1059,7 @@ async function activatePromo(_, { name, title, username, navigator, locationData
 
         const promo = promoRows[0];
 
-        // Проверяем, использовал ли уже этот пользователь данный промокод
+        // 3. Проверяем, использовал ли уже этот пользователь данный промокод
         const { rows: usedRows } = await db.query(`
             SELECT 1 FROM users_used_promocodes
             WHERE user_id = $1 AND promo_id = $2
@@ -780,7 +1072,7 @@ async function activatePromo(_, { name, title, username, navigator, locationData
             };
         }
 
-        // Проверяем срок действия
+        // 4. Проверяем срок действия
         if (new Date(promo.expired_at) - new Date() < 0) {
             await db.query('UPDATE products_promocodes SET is_used = true WHERE id = $1', [promo.id]);
             return {
@@ -789,7 +1081,7 @@ async function activatePromo(_, { name, title, username, navigator, locationData
             };
         }
 
-        // В SQL: used_amount - сколько раз активировали, activations_amount - лимит активаций
+        // 5. Проверяем лимит активаций
         if ((promo.used_amount || 0) + 1 > promo.activations_amount) {
             await db.query('UPDATE products_promocodes SET is_used = true WHERE id = $1', [promo.id]);
             createLog({
@@ -803,7 +1095,7 @@ async function activatePromo(_, { name, title, username, navigator, locationData
             };
         }
 
-        // Активируем промокод
+        // 6. Активируем промокод
         await db.query(`
             UPDATE products_promocodes
             SET used_amount = COALESCE(used_amount, 0) + 1,
@@ -831,6 +1123,39 @@ async function activatePromo(_, { name, title, username, navigator, locationData
     }
 }
 
+// ЭКСПОРТ ДЛЯ ЦИКЛИЧЕСКОЙ ЗАВИСИМОСТИ (ЛР1 обнаружит это!)
+// updateSubscriptions.js импортирует эту функцию
+async function buildFullUser(db, userRow) {
+    if (!userRow) return null;
+
+    const { rows: subRows } = await db.query(`
+        SELECT s.subscription_id AS id, s.status, s.active_until AS "activelyUntil",
+               s.freezed_at AS "freezeTime", COALESCE(s.was_freezed, s.freezed_at IS NOT NULL) AS "wasFreezed",
+               p.title, p.product_for AS "productFor", phi.image_homepage AS "imageURL"
+        FROM subscription s
+        JOIN products p ON p.id = s.product_id
+        LEFT JOIN products_homepage_info phi ON phi.product_id = p.id
+        WHERE s.user_id = $1
+    `, [userRow.id]);
+
+    return {
+        _id: userRow.id,
+        id: userRow.id,
+        name: userRow.name,
+        email: userRow.email,
+        subscriptions: subRows.map(r => ({
+            id: r.id,
+            status: {
+                isActive: r.status === 'active',
+                isFreezed: r.status === 'freezed',
+                isExpired: r.status === 'expired'
+            },
+            activelyUntil: r.activelyUntil,
+            title: r.title
+        }))
+    };
+}
+
 module.exports = {
     getUser,
     getUsers,
@@ -856,5 +1181,5 @@ module.exports = {
     issueSubscription,
     refuseSub,
     activatePromo,
-    buildFullUser // Экспортируем, так как пригодится в products.js и updateSubscriptions.js!
+    buildFullUser // ЭКСПОРТИРУЕМ для циклической зависимости с updateSubscriptions.js
 };
