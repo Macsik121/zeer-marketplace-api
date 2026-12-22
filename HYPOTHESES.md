@@ -68,3 +68,5 @@
 - **H1, H2, H4** — по p50/p95/p99 из JSON-выгрузок k6 (медиана по 3 прогонам).
 - **H3** — по `docker stats` каждые 2 с в `results/monitoring.csv`.
 - **H5** — по метрике `http_req_failed` в сводке k6.
+
+

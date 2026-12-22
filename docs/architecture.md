@@ -68,7 +68,7 @@ flowchart TB
             subgraph PgC["zeer_postgres (PostgreSQL 15-alpine)<br/>cpus: 1.0, memory: 512M<br/>ports: 5432→5432"]
                 PgProc["postgres<br/>shared_buffers (default)<br/>volume: postgres_data"]
             end
-            ApiProc -->|DATABASE_URL<br/>postgresql://postgres:postgres@postgres:5432/zeer_db| PgProc
+            ApiProc -->|"DATABASE_URL: postgresql://postgres:postgres@postgres:5432/zeer_db"| PgProc
         end
         K6["k6 v2.3.0<br/>(запускается с хоста)"]
         K6 -->|http://localhost:3000/graphql| ApiC
@@ -82,7 +82,50 @@ flowchart TB
 
 ---
 
-## 3. Sequence diagram: типичный запрос
+## 3. Use Case diagram (прецеденты)
+
+```mermaid
+flowchart LR
+    User((Пользователь))
+    Admin((Администратор))
+    K6((k6 / нагрузка))
+
+    subgraph System["zeer_marketplace_api (GraphQL)"]
+        direction TB
+        UC1(["Получить каталог продуктов<br/>products, popularProducts"])
+        UC2(["Получить профиль пользователя<br/>user(name) — N+1"])
+        UC3(["Создать лог действия<br/>createLog"])
+        UC4(["Запрос на сброс привязки<br/>makeResetRequest"])
+        UC5(["Зарегистрировать краш<br/>logCrash"])
+        UC6(["Управление подписками / ключами<br/>updateSubscriptions"])
+    end
+
+    User --> UC1
+    User --> UC3
+    Admin --> UC2
+    Admin --> UC6
+    K6 --> UC1
+    K6 --> UC2
+    K6 --> UC3
+    K6 --> UC4
+    K6 --> UC5
+
+    classDef read fill:#d4edda,stroke:#28a745
+    classDef write fill:#f8d7da,stroke:#dc3545
+    class UC1,UC2 read
+    class UC3,UC4,UC5,UC6 write
+```
+
+**Актёры:**
+- **Пользователь** — чтение каталога, логирование своих действий (S1-чтение + S2-запись).
+- **Администратор** — доступ к «тяжёлому» профилю `user(name)` с N+1 и управлению подписками.
+- **k6** — генератор нагрузки, покрывает все 5 use cases в сценариях S1/S2/S3.
+
+**Связь со сценариями нагрузки:** S1 = UC1 + UC2 (чтение); S2 = UC3 + UC4 + UC5 (запись); S3 = все пять (80/20). Use case `UC2` — единственный «тяжёлый» (6 SQL, N+1), именно он создаёт бимодальность p99/p50=61.5.
+
+---
+
+## 4. Sequence diagram: типичный запрос
 
 ```mermaid
 sequenceDiagram
@@ -116,11 +159,11 @@ sequenceDiagram
 
 ---
 
-## 4. Что меняется в следующих ЛР
+## 5. Что меняется в следующих ЛР
 
 | Диаграмма | Меняется от ЛР к ЛР? |
 |---|---|
 | Component | ✅ Да (ЛР1+ добавляет слои, разбивает `db_actions/`) |
 | Deployment | ✅ Да (ЛР3+ добавляет Redis, очереди и пр.) |
+| Use Case | ❌ Нет (актёры и прецеденты одни — меняется только «как» реализованы) |
 | Sequence | ✅ Да (меняется число SQL-запросов, появляются кэши) |
-| Entity/Use Case | ❌ Нет (предметная область одна) |

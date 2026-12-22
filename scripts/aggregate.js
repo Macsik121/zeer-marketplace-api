@@ -1,7 +1,8 @@
 // --- scripts/aggregate.js ---
 // Агрегатор результатов k6 для ЛР0.
-// Читает все results/*.json, вычисляет медианы по 3 прогонам и сохраняет
-// в results/aggregated.json + results/table.md (таблица для baseline-results.md).
+// Читает все results/*.json (NDJSON формат k6 --out json),
+// собирает все точки http_req_duration, считает p50/p95/p99 для каждого прогона,
+// затем медиану по 3 прогонам.
 //
 // Запуск: node scripts/aggregate.js
 
@@ -10,15 +11,11 @@ const path = require('path');
 
 const RESULTS_DIR = path.join(__dirname, '..', 'results');
 
-// Метрики, которые нас интересуют из k6 JSON
-const INTERESTING_METRICS = [
-    'http_req_duration',
-    'http_req_failed',
-    'http_reqs',
-    'iterations',
-    'data_received',
-    'data_sent',
-];
+function percentile(sortedValues, p) {
+    if (!sortedValues.length) return null;
+    const idx = Math.ceil(sortedValues.length * p) - 1;
+    return sortedValues[Math.max(0, Math.min(idx, sortedValues.length - 1))];
+}
 
 function median(values) {
     if (!values.length) return null;
@@ -32,39 +29,74 @@ function minMax(values) {
     return [Math.min(...values), Math.max(...values)];
 }
 
-function readK6Summary(filePath) {
-    // k6 --out json пишет NDJSON: по одной метрике на строку.
-    // Нас интересуют строки type=Metric (описание) и type=Point (значения).
-    // Но проще взять финальную сводку из конца вывода, если запускать k6 с --summary-export.
-    // Здесь — читаем summary-export формат (объект с метриками).
+function readK6NDJSON(filePath) {
+    // Парсит NDJSON от k6 --out json, собирает все значения метрик
     const text = fs.readFileSync(filePath, 'utf8');
     const lines = text.split('\n').filter(Boolean);
 
-    const metrics = {};
+    const durations = [];
+    const fails = [];
+    let reqCount = 0;
+    let iterCount = 0;
+    let dataReceived = 0;
+    let dataSent = 0;
 
     for (const line of lines) {
         let obj;
         try { obj = JSON.parse(line); } catch { continue; }
 
-        if (obj.type === 'Metric' && obj.data && INTERESTING_METRICS.includes(obj.data.name)) {
-            metrics[obj.data.name] = { type: obj.data.type, contains: obj.data.contains, values: {} };
-        }
-
-        if (obj.type === 'Point' && INTERESTING_METRICS.includes(obj.metric)) {
-            // точки нам не нужны для медианы по прогонам — мы агрегируем финальную сводку каждого прогона
+        if (obj.type === 'Point') {
+            if (obj.metric === 'http_req_duration') {
+                durations.push(obj.data.value);
+            }
+            if (obj.metric === 'http_req_failed') {
+                fails.push(obj.data.value);
+            }
+            if (obj.metric === 'http_reqs') {
+                reqCount++;
+            }
+            if (obj.metric === 'iterations') {
+                iterCount++;
+            }
+            if (obj.metric === 'data_received') {
+                dataReceived += obj.data.value;
+            }
+            if (obj.metric === 'data_sent') {
+                dataSent += obj.data.value;
+            }
         }
     }
 
-    return metrics;
-}
+    // Сортируем для перцентилей
+    durations.sort((a, b) => a - b);
 
-function readK6SummaryExport(filePath) {
-    // Если запускали с --summary-export, файл — это обычный JSON
-    try {
-        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    } catch {
-        return null;
-    }
+    return {
+        http_req_duration: {
+            values: durations,
+            p50: percentile(durations, 0.50),
+            p90: percentile(durations, 0.90),
+            p95: percentile(durations, 0.95),
+            p99: percentile(durations, 0.99),
+            avg: durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null,
+            count: durations.length,
+        },
+        http_req_failed: {
+            rate: fails.length ? fails.reduce((a, b) => a + b, 0) / fails.length : 0,
+            count: fails.length,
+        },
+        http_reqs: {
+            count: reqCount,
+        },
+        iterations: {
+            count: iterCount,
+        },
+        data_received: {
+            total: dataReceived,
+        },
+        data_sent: {
+            total: dataSent,
+        },
+    };
 }
 
 function findRuns() {
@@ -86,19 +118,6 @@ function findRuns() {
     return runs;
 }
 
-function extractStats(summaryJson) {
-    // summary-export формат k6: { metrics: { http_req_duration: { values: { avg, min, med, max, 'p(90)', 'p(95)', 'p(99)' } }, ... } }
-    if (!summaryJson || !summaryJson.metrics) return null;
-
-    const out = {};
-    for (const name of INTERESTING_METRICS) {
-        const m = summaryJson.metrics[name];
-        if (!m) continue;
-        out[name] = m.values || m;
-    }
-    return out;
-}
-
 function aggregate() {
     const runs = findRuns();
     const aggregated = {};
@@ -107,33 +126,8 @@ function aggregate() {
         const runStats = [];
 
         for (const { file } of fileList) {
-            // Пробуем summary-export (если запускали с --summary-export=...)
-            let stats = readK6SummaryExport(file);
-
-            // Иначе — парсим NDJSON и берём последнее значение каждой метрики (кумулятивное)
-            if (!stats) {
-                const text = fs.readFileSync(file, 'utf8');
-                const lines = text.split('\n').filter(Boolean);
-                const lastMetrics = {};
-
-                for (const line of lines) {
-                    let obj;
-                    try { obj = JSON.parse(line); } catch { continue; }
-                    if (obj.type === 'Point' && INTERESTING_METRICS.includes(obj.metric)) {
-                        // Берём последнее значение каждой метрики (в конце прогона оно кумулятивное)
-                        lastMetrics[obj.metric] = obj.data;
-                    }
-                }
-
-                // Формируем псевдо-summary
-                stats = { metrics: {} };
-                for (const [name, data] of Object.entries(lastMetrics)) {
-                    stats.metrics[name] = { values: data.value !== undefined ? { avg: data.value } : data };
-                }
-            }
-
-            const extracted = extractStats(stats);
-            if (extracted) runStats.push(extracted);
+            const stats = readK6NDJSON(file);
+            runStats.push(stats);
         }
 
         if (runStats.length === 0) continue;
@@ -141,41 +135,47 @@ function aggregate() {
         // Собираем медианы по прогонам
         const aggEntry = { runs: runStats.length, metrics: {} };
 
-        const metricNames = new Set();
-        for (const rs of runStats) Object.keys(rs).forEach((k) => metricNames.add(k));
+        // http_req_duration
+        const p50s = runStats.map(s => s.http_req_duration.p50).filter(v => v != null);
+        const p95s = runStats.map(s => s.http_req_duration.p95).filter(v => v != null);
+        const p99s = runStats.map(s => s.http_req_duration.p99).filter(v => v != null);
+        const avgs = runStats.map(s => s.http_req_duration.avg).filter(v => v != null);
 
-        for (const name of metricNames) {
-            const p50s = [];
-            const p95s = [];
-            const p99s = [];
-            const avgs = [];
-            const counts = [];
-            const failsRates = [];
+        aggEntry.metrics.http_req_duration = {
+            p50_median: median(p50s),
+            p50_minmax: minMax(p50s),
+            p95_median: median(p95s),
+            p95_minmax: minMax(p95s),
+            p99_median: median(p99s),
+            p99_minmax: minMax(p99s),
+            avg_median: median(avgs),
+            count_median: median(runStats.map(s => s.http_req_duration.count)),
+        };
 
-            for (const rs of runStats) {
-                const v = rs[name];
-                if (!v) continue;
+        // http_req_failed
+        const failRates = runStats.map(s => s.http_req_failed.rate);
+        aggEntry.metrics.http_req_failed = {
+            rate_median: median(failRates),
+            rate_minmax: minMax(failRates),
+        };
 
-                if (v.med !== undefined) p50s.push(v.med);
-                if (v['p(95)'] !== undefined) p95s.push(v['p(95)']);
-                if (v['p(99)'] !== undefined) p99s.push(v['p(99)']);
-                if (v.avg !== undefined) avgs.push(v.avg);
-                if (v.count !== undefined) counts.push(v.count);
-                if (v.rate !== undefined) failsRates.push(v.rate);
-            }
+        // http_reqs
+        const reqCounts = runStats.map(s => s.http_reqs.count);
+        aggEntry.metrics.http_reqs = {
+            count_median: median(reqCounts),
+        };
 
-            aggEntry.metrics[name] = {
-                p50_median: median(p50s),
-                p50_minmax: minMax(p50s),
-                p95_median: median(p95s),
-                p95_minmax: minMax(p95s),
-                p99_median: median(p99s),
-                p99_minmax: minMax(p99s),
-                avg_median: median(avgs),
-                count_median: median(counts),
-                rate_median: median(failsRates),
-            };
-        }
+        // iterations
+        const iterCounts = runStats.map(s => s.iterations.count);
+        aggEntry.metrics.iterations = {
+            count_median: median(iterCounts),
+        };
+
+        // data_received / data_sent
+        const dataRecv = runStats.map(s => s.data_received.total);
+        const dataSent = runStats.map(s => s.data_sent.total);
+        aggEntry.metrics.data_received = { total_median: median(dataRecv) };
+        aggEntry.metrics.data_sent = { total_median: median(dataSent) };
 
         aggregated[key] = aggEntry;
     }
@@ -190,16 +190,16 @@ function renderTable(agg) {
 
     for (const [key, data] of Object.entries(agg)) {
         const [scenario, level] = key.split('/');
-        const dur = data.metrics['http_req_duration'] || {};
-        const failed = data.metrics['http_req_failed'] || {};
-        const reqs = data.metrics['http_reqs'] || {};
+        const dur = data.metrics.http_req_duration || {};
+        const failed = data.metrics.http_req_failed || {};
+        const reqs = data.metrics.http_reqs || {};
 
         const p50 = dur.p50_median !== null && dur.p50_median !== undefined
             ? `${dur.p50_median.toFixed(1)} [${(dur.p50_minmax[0] || 0).toFixed(1)}–${(dur.p50_minmax[1] || 0).toFixed(1)}]`
             : '—';
         const p95 = dur.p95_median != null ? dur.p95_median.toFixed(1) : '—';
         const p99 = dur.p99_median != null ? dur.p99_median.toFixed(1) : '—';
-        const rps = reqs.rate_median != null ? reqs.rate_median.toFixed(2) : '—';
+        const rps = reqs.count_median != null ? reqs.count_median.toFixed(0) : '—';
         const errRate = failed.rate_median != null ? (failed.rate_median * 100).toFixed(2) : '—';
 
         lines.push(`| ${scenario} | ${level} | ${data.runs} | ${p50} | ${p95} | ${p99} | ${rps} | ${errRate} |`);
