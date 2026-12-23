@@ -294,63 +294,71 @@ CREATE INDEX IF NOT EXISTS idx_faq_answers_faq_id ON faq_answers(faq_id);
 -- INITIAL DATA (Products)
 -- ============================================
 
--- Insert sample products
-INSERT INTO products (title, product_for, description, image_dashboard, image_logo, bought_times, location_onclick, status) VALUES
-('Aim Assist Pro', 'CS2', 'Professional aim assist tool', '/images/aim-assist.png', '/logo/aim-assist-logo.png', 0, '/dashboard/products/Aim Assist Pro', 'active'),
-('Radar Hack', 'CS2', 'Advanced radar visibility', '/images/radar.png', '/logo/radar-logo.png', 0, '/dashboard/products/Radar Hack', 'active'),
-('Skin Changer', 'CS2', 'Custom skins for weapons', '/images/skins.png', '/logo/skins-logo.png', 0, '/dashboard/products/Skin Changer', 'active');
+-- Insert products from scripts/init.mongodb.js
+INSERT INTO products (title, product_for, description, image_dashboard, image_logo, bought_times, location_onclick, status)
+SELECT v.title, v.product_for,
+       'Собственное подмножество в принципе трансформирует разрыв функции. Векторное поле непредсказуемо.',
+       v.image_dashboard, '/images/trash.jpg', 0,
+       '/dashboard/products/' || v.title, 'undetect'
+FROM (VALUES
+    ('hwid spoofer',     'Apex Legends', '/images/morgh.jpg'),
+    ('zeer-changer',     'CS:GO',        '/images/i''m10.jpg'),
+    ('Damage Plus',      'Cross Fire',   '/images/graphics-card.jpg'),
+    ('esp + wallhack',   'Unknown',      '/images/esp_wallhack.png'),
+    ('tournament',       'PUBG',         '/images/tournament.png'),
+    ('Not HWID spoofer', 'Apex',         '/images/graphics-card.jpg'),
+    ('hwid spofer2',     'Apex Legends', '/images/morgh.jpg')
+) AS v(title, product_for, image_dashboard);
 
 -- Insert product general info
 INSERT INTO products_general_info (product_id, working_time, bans_count, update_frequency, cost_per_day)
-SELECT id, '24/7', 0, 'Daily', 100.00 FROM products WHERE title = 'Aim Assist Pro';
-
-INSERT INTO products_general_info (product_id, working_time, bans_count, update_frequency, cost_per_day)
-SELECT id, '24/7', 0, 'Weekly', 80.00 FROM products WHERE title = 'Radar Hack';
-
-INSERT INTO products_general_info (product_id, working_time, bans_count, update_frequency, cost_per_day)
-SELECT id, '24/7', 0, 'Monthly', 50.00 FROM products WHERE title = 'Skin Changer';
+SELECT p.id, 'Больше 1 года', 0, 'Еженедельно', v.cost_per_day
+FROM (VALUES
+    ('hwid spoofer',     12.00),
+    ('zeer-changer',     10.00),
+    ('Damage Plus',      15.00),
+    ('esp + wallhack',   14.00),
+    ('tournament',       15.00),
+    ('Not HWID spoofer', 20.00),
+    ('hwid spofer2',     12.00)
+) AS v(title, cost_per_day)
+JOIN products p ON p.title = v.title;
 
 -- Insert product homepage info
 INSERT INTO products_homepage_info (product_id, image_homepage, cost_from)
-SELECT id, '/images/homepage/aim-assist.jpg', 100.00 FROM products WHERE title = 'Aim Assist Pro';
-
-INSERT INTO products_homepage_info (product_id, image_homepage, cost_from)
-SELECT id, '/images/homepage/radar.jpg', 80.00 FROM products WHERE title = 'Radar Hack';
-
-INSERT INTO products_homepage_info (product_id, image_homepage, cost_from)
-SELECT id, '/images/homepage/skins.jpg', 50.00 FROM products WHERE title = 'Skin Changer';
+SELECT p.id, v.image_homepage, 34.00
+FROM (VALUES
+    ('hwid spoofer',     '/images/hwid-spoofer.png'),
+    ('zeer-changer',     '/images/zeer-changer.png'),
+    ('Damage Plus',      '/images/tournament.png'),
+    ('esp + wallhack',   '/images/esp_wallhack.png'),
+    ('tournament',       '/images/tournament.png'),
+    ('Not HWID spoofer', '/images/hwid-spoofer.png'),
+    ('hwid spofer2',     '/images/hwid-spoofer.png')
+) AS v(title, image_homepage)
+JOIN products p ON p.title = v.title;
 
 -- Insert product characteristics
 INSERT INTO products_characteristics (product_id, version, os_support, cpu_support, game_mode, developer, supported_anti_cheats)
-SELECT id, '2.0', 'Windows 10/11', 'Intel/AMD', 'Fullscreen', 'Zeer Team', 'VAC, FaceIt' FROM products WHERE title = 'Aim Assist Pro';
+SELECT p.id,
+       'Все у кого есть античит BE / EAC',
+       'Windows (x64 only): Windows 10 Only (stable build)',
+       'Intel / AMD',
+       'Любой',
+       'Zeer',
+       'BattlEye (BE), Easy Anti-Cheat (EAC)'
+FROM products p;
 
-INSERT INTO products_characteristics (product_id, version, os_support, cpu_support, game_mode, developer, supported_anti_cheats)
-SELECT id, '1.5', 'Windows 10/11', 'Intel/AMD', 'Windowed', 'Zeer Team', 'VAC' FROM products WHERE title = 'Radar Hack';
-
-INSERT INTO products_characteristics (product_id, version, os_support, cpu_support, game_mode, developer, supported_anti_cheats)
-SELECT id, '3.0', 'Windows 10/11', 'Intel/AMD', 'Any', 'Zeer Team', 'VAC, EAC' FROM products WHERE title = 'Skin Changer';
-
--- Insert product costs
+-- Insert product costs (cost_per_period is NUMERIC(10, 2) in this schema)
 INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 100.00, 100.00, '1 Day', 1 FROM products WHERE title = 'Aim Assist Pro';
-
-INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 2500.00, 2500.00, '1 Month', 30 FROM products WHERE title = 'Aim Assist Pro';
-
-INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 27000.00, 27000.00, '1 Year', 365 FROM products WHERE title = 'Aim Assist Pro';
-
-INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 80.00, 80.00, '1 Day', 1 FROM products WHERE title = 'Radar Hack';
-
-INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 2000.00, 2000.00, '1 Month', 30 FROM products WHERE title = 'Radar Hack';
-
-INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 50.00, 50.00, '1 Day', 1 FROM products WHERE title = 'Skin Changer';
-
-INSERT INTO products_costs (product_id, cost, cost_per_period, menu_text, days)
-SELECT id, 1200.00, 1200.00, '1 Month', 30 FROM products WHERE title = 'Skin Changer';
+SELECT p.id, c.cost, c.cost_per_period, c.menu_text, c.days
+FROM products p
+CROSS JOIN (VALUES
+    (228.00,  228.00,  'Еженедельно',   7),
+    (12.00,   12.00,   'Ежеквартально', 1),
+    (4320.00, 4320.00, 'Ежегодно',      365),
+    (360.00,  360.00,  'Ежемесячно',    30)
+) AS c(cost, cost_per_period, menu_text, days);
 
 -- ============================================
 -- ADMIN USER (default password: admin123)

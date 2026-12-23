@@ -8,11 +8,13 @@ async function injectLogs() {
         const { rows } = await db.query(`
             SELECT
                 id,
-                user_name AS "name",
+                COALESCE(user_name, '') AS "name",
                 happened_at AS "date",
                 COALESCE(steam_id, '') AS "idSteam",
                 COALESCE(IP, '') AS ip,
-                COALESCE(location, '') AS location
+                '' AS location,
+                '' AS platform,
+                '' AS action
             FROM inject_logs
             ORDER BY id DESC
         `);

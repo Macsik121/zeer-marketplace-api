@@ -7,12 +7,12 @@ async function crashLogs() {
         const { rows } = await db.query(`
             SELECT
                 id,
-                user_name AS "name",
+                COALESCE(user_name, '') AS "name",
                 happened_at AS "date",
                 COALESCE(error_code::text, '') AS "codeError",
                 COALESCE(error_description, '') AS "errorDesc",
                 COALESCE(time_played::text, '0') AS "playingTime",
-                action AS "full_log_excetion"
+                COALESCE(action, '') AS "full_log_excetion"
             FROM crash_logs
             ORDER BY id DESC
         `);

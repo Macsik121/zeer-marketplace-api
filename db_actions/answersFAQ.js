@@ -20,6 +20,7 @@ async function getAnswers() {
                 SELECT
                     id,
                     answer_text AS title,
+                    answer_text AS answer,
                     usefulness_rate AS "usefulRate",
                     rates_count AS "rateCount",
                     created_at AS "dateOfCreation"
@@ -123,8 +124,8 @@ async function createAnswer(_, { sort, answer }) {
         const { rows } = await db.query(`
             INSERT INTO faq_answers (faq_id, answer_text, usefulness_rate, rates_count, created_at)
             VALUES ($1, $2, 0, 0, NOW())
-            RETURNING id, answer_text AS title, usefulness_rate AS "usefulRate", rates_count AS "rateCount", created_at AS "dateOfCreation"
-        `, [faqId, answer.title || answer]);
+            RETURNING id, answer_text AS title, answer_text AS answer, usefulness_rate AS "usefulRate", rates_count AS "rateCount", created_at AS "dateOfCreation"
+        `, [faqId, answer.title || answer.answer || answer]);
 
         return rows[0];
     } catch (error) {
@@ -172,6 +173,7 @@ async function getSort(_, { sort }) {
             SELECT
                 id,
                 answer_text AS title,
+                answer_text AS answer,
                 usefulness_rate AS "usefulRate",
                 rates_count AS "rateCount",
                 created_at AS "dateOfCreation"

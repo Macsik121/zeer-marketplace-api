@@ -10,10 +10,12 @@ async function actionLogs() {
             SELECT
                 id,
                 happened_at AS "date",
-                user_name AS "name",
+                COALESCE(user_name, '') AS "name",
                 COALESCE(ip, '') AS "IP",
                 COALESCE(location, '') AS location,
-                action
+                'Unknown browser' AS browser,
+                'Unknown OS' AS platform,
+                COALESCE(action, '') AS action
             FROM action_logs
             ORDER BY id DESC
         `);
@@ -74,7 +76,7 @@ async function createLog(
             RETURNING id, happened_at AS date, user_name AS name, ip AS "IP", location, action
         `, [name, action, ip, location]);
 
-        const actionLog = rows[0];
+        const actionLog = { ...rows[0], browser, platform };
         return actionLog;
     } catch (error) {
         console.log(error);
